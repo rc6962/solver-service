@@ -255,6 +255,14 @@ def db() -> sqlite3.Connection:
                 day TEXT NOT NULL,
                 month TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                ip TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts);
             """
         )
         # migrate older schema if columns missing
@@ -448,7 +456,7 @@ def solve_ocr(task: dict) -> Optional[str]:
 
 
 def solve_audio_sync(task: dict) -> Optional[str]:
-    """Audio challenge transcription via ffmpeg 16kHz + Modulate Velma-2 / Groq Whisper."""
+    """Audio challenge transcription via ffmpeg 16kHz + paid SaaS STT (Modulate Velma-2, fallback Groq Whisper)."""
     body = task.get("body") or task.get("audioBase64") or ""
     if not body:
         return None
@@ -461,19 +469,20 @@ def solve_audio_sync(task: dict) -> Optional[str]:
         wav = os.path.join(tmpdir, "clip.wav")
         with open(src, "wb") as f:
             f.write(raw)
-        if shutil.which("ffmpeg"):
-            subprocess.run(
-                [
-                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                    "-i", src, "-ac", "1", "-ar", "16000",
-                    "-af", "silenceremove=start_periods=1:start_silence=0.1:start_threshold=-45dB",
-                    wav,
-                ],
-                check=False,
-                timeout=15,
-            )
+        if not shutil.which("ffmpeg"):
+            return None
+        subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", src, "-ac", "1", "-ar", "16000",
+                "-af", "silenceremove=start_periods=1:start_silence=0.1:start_threshold=-45dB",
+                wav,
+            ],
+            check=True,
+            timeout=15,
+        )
         if not os.path.exists(wav):
-            wav = src
+            return None
         wav_bytes = open(wav, "rb").read()
         # 1. Primary: Modulate Velma-2 STT
         if MODULATE_API_KEY:
@@ -862,19 +871,21 @@ async def process_one(row: sqlite3.Row) -> None:
         db().execute(
             """
             UPDATE tasks
-               SET status='ready',
-                   solution=?,
-                   cost=?,
-                   charged=1,
-                   handler=?,
-                   upstream_id=?,
-                   upstream_provider=?,
-                   completed_at=?
-             WHERE id=?
-            """,
+              SET status='ready',
+                  solution=?,
+                  cost=?,
+                  charged=?,
+                  handler=?,
+                  upstream_id=?,
+                  upstream_provider=?,
+                  completed_at=?
+            WHERE id=?
+           """,
             (
                 json.dumps(solution),
                 cost,
+                # Only a paid upstream handler actually debits client balance.
+                1 if str(handler_used).startswith("paid:") else 0,
                 handler_used,
                 upstream_id,
                 upstream_provider,
@@ -882,10 +893,11 @@ async def process_one(row: sqlite3.Row) -> None:
                 row["id"],
             ),
         )
-        db().execute(
-            "UPDATE clients SET balance = MAX(0, balance - ?) WHERE id=?",
-            (cost, client_id),
-        )
+        if str(handler_used).startswith("paid:"):
+            db().execute(
+                "UPDATE clients SET balance = MAX(0, balance - ?) WHERE id=?",
+                (cost, client_id),
+            )
     else:
         db().execute(
             """
@@ -927,11 +939,15 @@ async def worker_loop() -> None:
             db().commit()
             await asyncio.sleep(0.15)
             continue
-        db().execute(
+        cur = db().execute(
             "UPDATE tasks SET status='processing', claimed_at=? WHERE id=? AND status='queued'",
             (now, row["id"]),
         )
         db().commit()
+        # A concurrent worker may have claimed this row first; only process
+        # it if we actually won the claim (rowcount 1).
+        if cur.rowcount != 1:
+            continue
 
         async def _run(r: sqlite3.Row) -> None:
             async with sem:
@@ -1329,16 +1345,35 @@ async def stats():
 
 @app.api_route("/admin/killswitch/{state}", methods=["GET", "POST"])
 async def killswitch(state: str, request: Request):
+    """Flip the paid-fallback killswitch. Admin-key gated (not clientKey).
+
+    Only a caller presenting the dedicated admin key may re-enable paid
+    fallback. A killswitch deletable by any valid clientKey would let one
+    fleet tool silently spend the whole box upstream the moment a paid key
+    is configured.
+    """
     ip = request.client.host if request.client else ""
-    if ip not in ("127.0.0.1", "::1"):
-        try:
-            body = await request.json()
-            key = body.get("clientKey") or ""
-        except Exception:
-            key = request.headers.get("X-Client-Key", "")
-        if get_client(key) is None:
-            return JSONResponse(err("ERROR_KEY_DOES_NOT_EXIST"))
+    admin_key = os.environ.get("SOLVER_ADMIN_KEY", "")
+    supplied = (request.headers.get("X-Solver-Admin-Key") or "").strip()
+    if not admin_key or not secrets.compare_digest(supplied, admin_key):
+        if ip in ("127.0.0.1", "::1"):
+            # Localhost (the service's own box) is trusted for ops tooling,
+            # but still only without a supplied-but-wrong key.
+            if supplied and not secrets.compare_digest(supplied, admin_key):
+                return JSONResponse(err("ERROR_FORBIDDEN"))
+        else:
+            return JSONResponse({"errorId": 1, "errorCode": "ERROR_FORBIDDEN",
+                                 "errorDescription": "admin key required"})
     os.makedirs(os.path.dirname(FALLBACK_OFF_FILE), exist_ok=True)
+    # Audit every flip, admin key or localhost.
+    try:
+        action = "killswitch_off" if state == "off" else ("killswitch_on" if state == "on" else "killswitch_invalid")
+        conn = db()
+        conn.execute("INSERT INTO audit(ts, ip, action) VALUES(?,?,?)",
+                     (time.time(), ip, action))
+        conn.commit()
+    except Exception:
+        pass
     if state == "off":
         open(FALLBACK_OFF_FILE, "a").close()
         return JSONResponse({"fallback_enabled": False})
